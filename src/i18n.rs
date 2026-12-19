@@ -144,6 +144,7 @@ impl I18n {
     fn lookup(&self, lang: &str, key: &str) -> Option<&Yaml> {
         key.split('.')
             .try_fold(self.strings.get(lang)?, |node, k| node.get(k))
+            .filter(|node| !node.is_null())
     }
 
     /// Looks `key` up for `lang`, falling back to the default language with a warning.
@@ -343,7 +344,7 @@ mod tests {
         i.strings.insert("en".into(), serde_yaml::from_str("nav: { pricing: Pricing }\nhi: Hi {{ name }}\nitems: { one: '{{ count }} item', other: '{{ count }} items' }").unwrap());
         i.strings.insert(
             "es".into(),
-            serde_yaml::from_str("nav: { pricing: Precios }").unwrap(),
+            serde_yaml::from_str("nav: { pricing: Precios }\nhi:").unwrap(),
         );
         i.register_page("es", "/es/pricing/");
         i.register_page("es", "/es/");
