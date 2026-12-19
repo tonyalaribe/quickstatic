@@ -14,6 +14,7 @@ The first static site generator built in Rust specifically for [Djot](https://dj
 - [Installation](#installation)
 - [Basic Usage](#basic-usage)
 - [Themes and Templates](#themes-and-templates)
+- [Multilingual Sites](#multilingual-sites)
 - [Repo Activity](#repo-activity)
 - [Contributors Guide](#contributors-guide)
 - [License](#license)
@@ -88,6 +89,41 @@ This is flexible and allows you to reference multiple themes from one QuickStati
 > [!TIP]
 > 
 > All themes exist in the `_quickstatic/themes/` folder and your QuickStatic site comes with a default theme named `default`.
+
+## Multilingual Sites
+
+Content translations follow Hugo and Zola; UI strings follow Shopify themes and Rails. Declare the languages in `quickstatic.yaml`:
+
+```yaml
+default_language: en
+languages:
+  en: { name: English, locale: en }
+  es: { name: Español, locale: es }
+  pt: { name: Português, locale: pt-BR }
+```
+
+**Pages.** A translation sits next to its page with the language before the extension: `pricing/index.es.md` renders to `/es/pricing/`. It uses the same layout as `pricing/index.md`, inherits any frontmatter keys it leaves out, and when its body is empty it reuses the original body, so a page whose text comes from frontmatter and `t` only needs translated frontmatter. Pages in the default language keep their URLs.
+
+**Strings.** Put UI strings in `_quickstatic/i18n/<lang>.yaml` (nested keys) and read them with the `t` filter. A missing key falls back to the default language, then to the `default:` argument, and the build prints each fallback with its text, which doubles as a translation to-do list:
+
+```liquid
+{{ "nav.pricing" | t }}
+{{ "cta.start" | t: default: "Start for free" }}
+{{ "compare.title" | t: default: "monoscope vs {name}", name: page.name }}
+{{ "cart.items" | t: count: 3 }}   {% comment %}picks the zero/one/other form{% endcomment %}
+```
+
+Placeholders can be written `{name}` or `{{ name }}`. `lang:` picks another language.
+
+**Template variables.** Each page gets `this.lang`, `this.locale` and `this.translations`, a list of `{lang, locale, name, permalink}` for every language version of the page, default language first. Use them for `<html lang>`, `hreflang` links, sitemaps and language switchers:
+
+```liquid
+<html lang="{{ this.locale }}">
+{% if this.translations.size > 1 %}{% for tr in this.translations %}
+<link rel="alternate" hreflang="{{ tr.locale }}" href="{{ config.base_url }}{{ tr.permalink }}">{% endfor %}{% endif %}
+```
+
+`{{ "/pricing/" | lang_url }}` points a link at the current language's version of a page when that page exists, and leaves it unchanged otherwise.
 
 ## Repo Activity
 

@@ -11,6 +11,7 @@ use std::{
     path::Path,
 };
 mod base_cli;
+mod i18n;
 mod sort;
 mod where_glob;
 use base_cli::Commands;
@@ -32,6 +33,13 @@ struct DocumentData {
     toc: Vec<TOC>,
     frontmatter: Value,
     permalink: String,
+    lang: String,
+    locale: String,
+    // Every language version of this page, this one included, default language first.
+    translations: Vec<i18n::Translation>,
+    // Path with the language suffix removed; it picks the layout and groups translations.
+    #[serde(skip)]
+    neutral_path: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,11 +57,19 @@ struct Config {
     title: String,
     layouts: IndexMap<String, String>,
     ignore: Vec<String>,
+    #[serde(default = "default_language")]
+    default_language: String,
+    #[serde(default)]
+    languages: IndexMap<String, Value>,
     #[serde(skip_deserializing)]
     raw: Value,
     // true under `serve`, so templates can skip e.g. analytics locally.
     #[serde(skip_deserializing)]
     dev: bool,
+}
+
+fn default_language() -> String {
+    "en".into()
 }
 
 #[derive(Debug, liquid::ObjectView, liquid::ValueView)]
@@ -195,7 +211,7 @@ async fn main() -> eyre::Result<()> {
 }
 
 async fn build_with_index(root_dir: String) -> eyre::Result<()> {
-    build(root_dir, false)?;
+    let config = build(root_dir, false)?;
 
     // Generate pagefind's search index
     // let options = pagefind::SearchOptions {
@@ -218,10 +234,13 @@ async fn build_with_index(root_dir: String) -> eyre::Result<()> {
     // let search_options = pagefind::SearchOptions::load(options).unwrap();
     // let runner = &mut pagefind::SearchState::new(search_options.clone());
 
-    let options = pagefind::options::PagefindServiceConfig::builder()
-        .keep_index_url(true)
-        .force_language("en".to_string())
-        .build();
+    // Multilingual sites let pagefind index each page under its <html lang>.
+    let builder = pagefind::options::PagefindServiceConfig::builder().keep_index_url(true);
+    let options = if config.languages.is_empty() {
+        builder.force_language(config.default_language).build()
+    } else {
+        builder.build()
+    };
     let mut runner =
         pagefind::api::PagefindIndex::new(Some(options)).expect("Options should be valid");
     let _ = runner
@@ -327,7 +346,7 @@ fn find_template(layouts_map: &IndexMap<String, String>, file_path: &str) -> eyr
     Err(eyre::eyre!("expecting a general layout glob such as **/*.md to be set in the ./quickstatic.yaml config file: {:?} layout_map: {:?}", file_path, layouts_map))
 }
 
-fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
+fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
     let dir = Path::new(&root_dir); // Specify the directory
 
     // Read the config into a config struct.
@@ -338,6 +357,11 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
     let mut config_struct: Config = serde_yaml::from_value(config_value.clone())?;
     config_struct.raw = config_value;
     config_struct.dev = dev;
+    let mut i18n = i18n::I18n::new(
+        config_struct.default_language.clone(),
+        config_struct.languages.clone(),
+    );
+    i18n.load_strings(&dir.join("_quickstatic/i18n"))?;
 
     let exclude_dir_names = vec!["_quickstatic", ".git", "node_modules"];
     copy_recursive(
@@ -376,26 +400,6 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
         liquid_mem_source.add(fp, src);
     }
 
-    let partials_compiler = EagerCompiler::new(liquid_mem_source);
-    // TODO: do this in a new loop, so the context can contain the entire render tree, to
-    // support referencing other documents in the template. Eg in table of content pages.
-    // or listing categories and tags.
-    let builder = liquid::ParserBuilder::with_stdlib()
-        .filter(crate::where_glob::WhereGlob)
-        .filter(crate::where_glob::Ternary)
-        .filter(crate::where_glob::StartsWith)
-        .filter(crate::where_glob::Equals)
-        .filter(crate::where_glob::Markdownify)
-        .filter(crate::where_glob::Date)
-        .filter(crate::sort::Sort)
-        .filter(liquid_lib::jekyll::Slugify)
-        .filter(liquid_lib::jekyll::Push)
-        .filter(liquid_lib::jekyll::Pop)
-        .filter(liquid_lib::jekyll::Unshift)
-        .filter(liquid_lib::jekyll::Shift)
-        .filter(liquid_lib::jekyll::ArrayToSentenceString)
-        .filter(liquid_lib::shopify::Pluralize);
-    let parser_builder = builder.partials(partials_compiler).build()?;
 
     // documents_map holds the entire documents tree and can be iterated eg via prefix.
     let mut documents_list = vec![];
@@ -403,6 +407,12 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
     for file_path in &file_paths {
         let file_path_str = file_path.to_string().to_owned();
         let file_path_no_root = file_path_str.strip_prefix(&root_dir).unwrap();
+        let (neutral_path, lang) = i18n.split_lang(file_path);
+        let neutral_no_root = format!(
+            "{}{}",
+            i18n.prefix(&lang),
+            neutral_path.strip_prefix(&root_dir).unwrap()
+        );
         let contents = fs::read_to_string(file_path.clone())?;
 
         // Any files with the liquid extension are stripped of the .liquid. The content is treated
@@ -419,13 +429,13 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
                 (
                     result.content.clone(),
                     frontmatter,
-                    file_path_no_root.strip_suffix(".md").unwrap().to_owned() + ".html",
+                    neutral_no_root.strip_suffix(".md").unwrap().to_owned() + ".html",
                 )
             } else {
                 (
                     contents,
                     serde_yaml::Value::Null,
-                    file_path_no_root
+                    neutral_no_root
                         .strip_suffix(".liquid")
                         .unwrap()
                         .to_owned(),
@@ -452,10 +462,66 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
                 .trim_end_matches("index.html")
                 .trim_start_matches("./_quickstatic/public")
                 .to_owned(),
+            locale: i18n.locale(&lang),
+            lang,
+            translations: vec![],
+            neutral_path,
         };
 
         documents_list.push(document);
     }
+
+    // Translations fall back to the default-language page for frontmatter keys they leave out, and
+    // for the whole body when theirs is empty (a template whose text comes from `t` and frontmatter).
+    let originals: HashMap<String, (Value, String)> = documents_list
+        .iter()
+        .filter(|d| d.lang == i18n.default)
+        .map(|d| (d.neutral_path.clone(), (d.frontmatter.clone(), d.markdown_body.clone())))
+        .collect();
+    for doc in &mut documents_list {
+        if let (true, Some((frontmatter, body))) = (doc.lang != i18n.default, originals.get(&doc.neutral_path)) {
+            i18n::inherit_frontmatter(frontmatter, &mut doc.frontmatter);
+            if doc.markdown_body.trim().is_empty() {
+                (doc.markdown_body, doc.content) = (body.clone(), body.clone());
+            }
+        }
+    }
+    let mut translations: HashMap<String, Vec<i18n::Translation>> = HashMap::new();
+    for doc in &documents_list {
+        i18n.register_page(&doc.lang, &doc.permalink);
+        translations
+            .entry(doc.neutral_path.clone())
+            .or_default()
+            .push(i18n.translation(&doc.lang, &doc.permalink));
+    }
+    for doc in &mut documents_list {
+        doc.translations = translations[&doc.neutral_path].clone();
+        doc.translations.sort_by_key(|t| i18n.rank(&t.lang));
+    }
+    let i18n = std::sync::Arc::new(i18n);
+
+    let partials_compiler = EagerCompiler::new(liquid_mem_source);
+    // TODO: do this in a new loop, so the context can contain the entire render tree, to
+    // support referencing other documents in the template. Eg in table of content pages.
+    // or listing categories and tags.
+    let builder = liquid::ParserBuilder::with_stdlib()
+        .filter(crate::where_glob::WhereGlob)
+        .filter(crate::where_glob::Ternary)
+        .filter(crate::where_glob::StartsWith)
+        .filter(crate::where_glob::Equals)
+        .filter(crate::where_glob::Markdownify)
+        .filter(crate::where_glob::Date)
+        .filter(crate::sort::Sort)
+        .filter(liquid_lib::jekyll::Slugify)
+        .filter(liquid_lib::jekyll::Push)
+        .filter(liquid_lib::jekyll::Pop)
+        .filter(liquid_lib::jekyll::Unshift)
+        .filter(liquid_lib::jekyll::Shift)
+        .filter(liquid_lib::jekyll::ArrayToSentenceString)
+        .filter(liquid_lib::shopify::Pluralize)
+        .filter(i18n::T(i18n.clone()))
+        .filter(i18n::LangUrl(i18n.clone()));
+    let parser_builder = builder.partials(partials_compiler).build()?;
 
     // Render all the markdowns and save them to final destination.
     let config_val = liquid::model::to_value(&config_struct)?;
@@ -469,6 +535,7 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
     };
     let mut layouts: HashMap<String, liquid::Template> = HashMap::new();
     for doc in &mut documents_list {
+        i18n.set_current(&doc.lang);
         let rendered = parser_builder
             .parse(&doc.markdown_body)
             .and_then(|t| t.render(&ctx(doc)?))
@@ -482,7 +549,7 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
 
         let layout = match doc.frontmatter.get("layout").and_then(|m| m.as_str()) {
             Some(l) => l.to_string(),
-            None => find_template(&config_struct.layouts, &doc.file_path)?,
+            None => find_template(&config_struct.layouts, &doc.neutral_path)?,
         };
         let template = match layouts.entry(layout) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -507,7 +574,7 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<()> {
         )?;
     }
 
-    Ok(())
+    Ok(config_struct)
 }
 
 fn process_markdown(md: &str) -> (String, Vec<TOC>) {
