@@ -37,6 +37,8 @@ struct DocumentData {
     locale: String,
     // Every language version of this page, this one included, default language first.
     translations: Vec<i18n::Translation>,
+    // Permalink of the default-language version, shared by every translation of the page.
+    translation_key: String,
     // Path with the language suffix removed; it picks the layout and groups translations.
     #[serde(skip)]
     neutral_path: String,
@@ -465,6 +467,7 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
             locale: i18n.locale(&lang),
             lang,
             translations: vec![],
+            translation_key: String::new(),
             neutral_path,
         };
 
@@ -492,11 +495,12 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
         translations
             .entry(doc.neutral_path.clone())
             .or_default()
-            .push(i18n.translation(&doc.lang, &doc.permalink));
+            .push(i18n.translation(&doc.lang, &doc.permalink, &doc.frontmatter));
     }
     for doc in &mut documents_list {
         doc.translations = translations[&doc.neutral_path].clone();
         doc.translations.sort_by_key(|t| i18n.rank(&t.lang));
+        doc.translation_key = doc.translations[0].permalink.clone();
     }
     let i18n = std::sync::Arc::new(i18n);
 
@@ -520,7 +524,8 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
         .filter(liquid_lib::jekyll::ArrayToSentenceString)
         .filter(liquid_lib::shopify::Pluralize)
         .filter(i18n::T(i18n.clone()))
-        .filter(i18n::LangUrl(i18n.clone()));
+        .filter(i18n::LangUrl(i18n.clone()))
+        .filter(i18n::InLang(i18n.clone()));
     let parser_builder = builder.partials(partials_compiler).build()?;
 
     // Render all the markdowns and save them to final destination.
@@ -570,7 +575,7 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
 
         write_to_location(
             doc.file_destination_path.to_owned(),
-            document_as_html.as_bytes(),
+            i18n.localize_links(&document_as_html, &doc.lang).as_bytes(),
         )?;
     }
 

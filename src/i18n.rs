@@ -29,6 +29,7 @@ pub struct Translation {
     pub locale: String,
     pub name: String,
     pub permalink: String,
+    pub title: String,
 }
 
 impl I18n {
@@ -86,13 +87,19 @@ impl I18n {
         self.field(lang, "locale")
     }
 
-    pub fn translation(&self, lang: &str, permalink: &str) -> Translation {
+    pub fn translation(&self, lang: &str, permalink: &str, frontmatter: &Yaml) -> Translation {
         let (lang, permalink) = (lang.to_string(), permalink.to_string());
+        let title = frontmatter
+            .get("title")
+            .and_then(Yaml::as_str)
+            .unwrap_or_default()
+            .into();
         Translation {
             locale: self.locale(&lang),
             name: self.field(&lang, "name"),
             lang,
             permalink,
+            title,
         }
     }
 
@@ -141,6 +148,32 @@ impl I18n {
         }
     }
 
+    /// Points every site-relative `href` in a page's HTML at its translation, except language
+    /// switcher links (those carrying `hreflang`), so links inside translated content stay in `lang`.
+    pub fn localize_links(&self, html: &str, lang: &str) -> String {
+        if lang == self.default {
+            return html.into();
+        }
+        let mut out = String::with_capacity(html.len());
+        let mut rest = html;
+        while let Some(i) = rest.find("href=\"/") {
+            let start = i + 6;
+            let end = start + rest[start..].find('"').unwrap_or(0);
+            let tag_start = rest[..i].rfind('<').unwrap_or(0);
+            let tag_end = end + rest[end..].find('>').unwrap_or(0);
+            let url = &rest[start..end];
+            out.push_str(&rest[..start]);
+            if rest[tag_start..tag_end].contains("hreflang") {
+                out.push_str(url);
+            } else {
+                out.push_str(&self.lang_url(url, lang));
+            }
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn lookup(&self, lang: &str, key: &str) -> Option<&Yaml> {
         key.split('.')
             .try_fold(self.strings.get(lang)?, |node, k| node.get(k))
@@ -165,10 +198,12 @@ impl I18n {
                 let text = match (self.lookup(&self.default, key), var("default")) {
                     (Some(node), _) => form(key, node, var("count"))?,
                     (None, Some(text)) => text.to_string(),
-                    (None, None) => return Err(format!(
+                    (None, None) => {
+                        return Err(format!(
                         "missing translation `{key}` for `{lang}` and the default language `{}`",
                         self.default
-                    )),
+                    ))
+                    }
                 };
                 if lang != self.default
                     && self.warned.lock().unwrap().insert(format!("{lang}:{key}"))
@@ -215,12 +250,36 @@ fn form(key: &str, node: &Yaml, count: Option<&str>) -> std::result::Result<Stri
     }
 }
 
-/// Gives a translation the frontmatter keys it leaves out, taken from its default-language page.
+/// Gives a translation what it leaves out of its default-language page's frontmatter, at any depth.
+/// Lists of objects merge item by item, matched by `id` when items have one and by position
+/// otherwise; items the translation lacks are appended. Other values in the translation win.
 pub fn inherit_frontmatter(base: &Yaml, own: &mut Yaml) {
+    let id = |y: &Yaml| y.get("id").cloned();
     match (base, own) {
-        (Yaml::Mapping(base), Yaml::Mapping(own)) => base.iter().for_each(|(k, v)| {
-            own.entry(k.clone()).or_insert_with(|| v.clone());
-        }),
+        (Yaml::Mapping(base), Yaml::Mapping(own)) => {
+            base.iter().for_each(|(k, v)| match own.get_mut(k) {
+                Some(o) => inherit_frontmatter(v, o),
+                None => {
+                    own.insert(k.clone(), v.clone());
+                }
+            })
+        }
+        (Yaml::Sequence(base), Yaml::Sequence(own))
+            if base.iter().chain(own.iter()).all(Yaml::is_mapping) =>
+        {
+            let mut missing = vec![];
+            for (i, b) in base.iter().enumerate() {
+                let found = match id(b) {
+                    Some(bid) => own.iter_mut().find(|o| id(o).as_ref() == Some(&bid)),
+                    None => own.get_mut(i).filter(|o| id(o).is_none()),
+                };
+                match found {
+                    Some(o) => inherit_frontmatter(b, o),
+                    None => missing.push(b.clone()),
+                }
+            }
+            own.extend(missing);
+        }
         (base, own @ Yaml::Null) => *own = base.clone(),
         _ => {}
     }
@@ -232,6 +291,11 @@ pub fn inherit_frontmatter(base: &Yaml, own: &mut Yaml) {
 #[derive(Clone)]
 pub struct T(pub Arc<I18n>);
 
+/// `{% assign p = page | in_lang %}` gives the current language's entry from a document's
+/// `translations` (`lang`, `locale`, `name`, `permalink`, `title`), or the default language's.
+#[derive(Clone)]
+pub struct InLang(pub Arc<I18n>);
+
 /// `{{ "/pricing/" | lang_url }}` gives `/es/pricing/` on Spanish pages when that page exists.
 /// An optional argument picks the language: `{{ "/" | lang_url: "fr" }}`.
 #[derive(Clone)]
@@ -239,6 +303,8 @@ pub struct LangUrl(pub Arc<I18n>);
 
 const T_REFLECTION: Reflection =
     Reflection("t", "Translate a key from _quickstatic/i18n/<lang>.yaml.");
+const IN_LANG_REFLECTION: Reflection =
+    Reflection("in_lang", "A document's version in the current language.");
 const LANG_URL_REFLECTION: Reflection =
     Reflection("lang_url", "Link to a page's translation when it exists.");
 
@@ -306,9 +372,18 @@ impl ParseFilter for LangUrl {
     }
 }
 
+impl ParseFilter for InLang {
+    fn parse(&self, args: FilterArguments) -> Result<Box<dyn Filter>> {
+        parse(&self.0, "in_lang", args)
+    }
+    fn reflection(&self) -> &dyn FilterReflection {
+        &IN_LANG_REFLECTION
+    }
+}
+
 impl Filter for Parsed {
-    fn evaluate(&self, input: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
-        let input = input.to_kstr();
+    fn evaluate(&self, value: &dyn ValueView, runtime: &dyn Runtime) -> Result<Value> {
+        let input = value.to_kstr();
         let mut vars = Vec::new();
         for (k, e) in &self.keyword {
             vars.push((k.clone(), e.evaluate(runtime)?.to_kstr().to_string()));
@@ -326,6 +401,26 @@ impl Filter for Parsed {
             .unwrap_or_else(|| self.i18n.current());
         let out = match self.name {
             "t" => self.i18n.t(&input, &lang, &vars).map_err(Error::with_msg)?,
+            "in_lang" => {
+                let translations = value
+                    .as_object()
+                    .and_then(|o| o.get("translations"))
+                    .and_then(|t| t.as_array())
+                    .ok_or_else(|| {
+                        Error::with_msg("in_lang expects a document with translations")
+                    })?;
+                let lang_of = |v: &dyn ValueView| {
+                    v.as_object()
+                        .and_then(|o| o.get("lang"))
+                        .map(|l| l.to_kstr().to_string())
+                };
+                let pick = translations
+                    .values()
+                    .find(|v| lang_of(*v).as_deref() == Some(&lang));
+                return Ok(pick
+                    .or_else(|| translations.first())
+                    .map_or(Value::Nil, |v| v.to_value()));
+            }
             _ => self.i18n.lang_url(&input, &lang),
         };
         Ok(Value::scalar(out))
@@ -349,6 +444,26 @@ mod tests {
         i.register_page("es", "/es/pricing/");
         i.register_page("es", "/es/");
         i
+    }
+
+    #[test]
+    fn translations_merge_nested_frontmatter_by_id_or_position() {
+        let base: Yaml = serde_yaml::from_str("sections: [{id: a, title: A, shot: x.png, bullets: [{title: B1, icon: i1}, {title: B2, icon: i2}]}, {id: b, title: B, shot: y.png}]\ntags: [one, two]").unwrap();
+        let mut own: Yaml = serde_yaml::from_str("sections: [{id: b, title: Be}, {id: a, title: Ah, bullets: [{title: Be1}]}]\ntags: [uno]").unwrap();
+        inherit_frontmatter(&base, &mut own);
+        let want: Yaml = serde_yaml::from_str("sections: [{id: b, title: Be, shot: y.png}, {id: a, title: Ah, bullets: [{title: Be1, icon: i1}, {title: B2, icon: i2}], shot: x.png}]\ntags: [uno]").unwrap();
+        assert_eq!(own, want);
+    }
+
+    #[test]
+    fn localizes_links_except_language_switchers() {
+        let i = site();
+        let html = r#"<a href="/pricing/">p</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#;
+        assert_eq!(
+            i.localize_links(html, "es"),
+            r#"<a href="/es/pricing/">p</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#
+        );
+        assert_eq!(i.localize_links(html, "en"), html);
     }
 
     #[test]
