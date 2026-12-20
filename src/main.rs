@@ -584,31 +584,23 @@ fn build(root_dir: String, dev: bool) -> eyre::Result<Config> {
 
 fn process_markdown(md: &str) -> (String, Vec<TOC>) {
     let events = jotdown::Parser::new(md);
-    let hds = events
-        .clone()
-        .filter_map(|item| match item {
-            Start(
-                Heading {
-                    level,
-                    has_section: _,
-                    id,
-                },
-                _,
-            ) => {
-                if level > 1 {
-                    Some(TOC {
-                        level: level.into(),
-                        title: id.clone().into_owned().replace("-", " "),
-                        id: id.into_owned(),
-                    })
-                } else {
-                    None
-                }
+    // TOC entries for h2 and deeper, titled with the heading's text (ids can be explicit or slugged).
+    let mut hds: Vec<TOC> = vec![];
+    let mut open = false;
+    for event in events.clone() {
+        match event {
+            Start(Heading { level, id, .. }, _) if level > 1 => {
+                open = true;
+                hds.push(TOC { level: level.into(), title: String::new(), id: id.into_owned() });
             }
-
-            _ => None,
-        })
-        .collect();
+            jotdown::Event::End(Heading { .. }) => open = false,
+            jotdown::Event::Str(text) if open => hds.last_mut().unwrap().title.push_str(&text),
+            jotdown::Event::Softbreak | jotdown::Event::NonBreakingSpace if open => {
+                hds.last_mut().unwrap().title.push(' ')
+            }
+            _ => {}
+        }
+    }
     (jotdown::html::render_to_string(events), hds)
 }
 
@@ -664,4 +656,14 @@ fn read_directory(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn toc_titles_come_from_heading_text_and_keep_explicit_ids() {
+        let (html, toc) = super::process_markdown("{#install-the-sdk}\n## Instala el `SDK` ahora\n\nTexto.\n");
+        assert!(html.contains(r#"id="install-the-sdk""#), "{html}");
+        assert_eq!((toc[0].id.as_str(), toc[0].title.as_str()), ("install-the-sdk", "Instala el SDK ahora"));
+    }
 }
