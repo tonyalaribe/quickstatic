@@ -102,7 +102,9 @@ languages:
   pt: { name: Português, locale: pt-BR }
 ```
 
-**Pages.** A translation sits next to its page with the language before the extension: `pricing/index.es.md` renders to `/es/pricing/`. It uses the same layout as `pricing/index.md`, inherits any frontmatter keys it leaves out, and when its body is empty it reuses the original body, so a page whose text comes from frontmatter and `t` only needs translated frontmatter. Pages in the default language keep their URLs.
+**Pages.** A translation sits next to its page with the language before the extension: `pricing/index.es.md` renders to `/es/pricing/`. It uses the same layout as `pricing/index.md`, and when its body is empty it reuses the original body. Its frontmatter is merged onto the original's at any depth: keys it leaves out are inherited, and lists of objects merge item by item (matched by `id`, else by position), so a translation can carry only its text fields while images, links and other structure come from the original. Pages in the default language keep their URLs. Site-relative links in a translated page's HTML point at the translated page when one exists (language-switcher links, which carry `hreflang`, are left alone).
+
+Headings keep stable anchors across languages with an explicit id: `{#install-the-sdk}` on the line above `## Instala el SDK`. Table-of-contents entries use the heading text.
 
 **Strings.** Put UI strings in `_quickstatic/i18n/<lang>.yaml` (nested keys) and read them with the `t` filter. A missing key falls back to the default language, then to the `default:` argument, and the build prints each fallback with its text, which doubles as a translation to-do list:
 
@@ -122,6 +124,8 @@ Placeholders can be written `{name}` or `{{ name }}`. `lang:` picks another lang
 {% if this.translations.size > 1 %}{% for tr in this.translations %}
 <link rel="alternate" hreflang="{{ tr.locale }}" href="{{ config.base_url }}{{ tr.permalink }}">{% endfor %}{% endif %}
 ```
+
+Each page also gets `this.translation_key`, the default-language page's permalink, shared by all its translations; use it to compare pages across languages (active menu items, breadcrumbs). `{% assign p = page | in_lang %}` gives any page's entry for the current language (`title`, `permalink`, ...), falling back to the default language, which lets a menu built from default-language pages show translated titles.
 
 `{{ "/pricing/" | lang_url }}` points a link at the current language's version of a page when that page exists, and leaves it unchanged otherwise.
 
