@@ -156,9 +156,15 @@ impl I18n {
         }
         let mut out = String::with_capacity(html.len());
         let mut rest = html;
-        while let Some(i) = rest.find("href=\"/") {
+        let next = |s: &str| {
+            [("href=\"/", '"'), ("href='/", '\'')]
+                .into_iter()
+                .filter_map(|(pat, q)| s.find(pat).map(|i| (i, q)))
+                .min()
+        };
+        while let Some((i, quote)) = next(rest) {
             let start = i + 6;
-            let end = start + rest[start..].find('"').unwrap_or(0);
+            let end = start + rest[start..].find(quote).unwrap_or(0);
             let tag_start = rest[..i].rfind('<').unwrap_or(0);
             let tag_end = end + rest[end..].find('>').unwrap_or(0);
             let url = &rest[start..end];
@@ -458,10 +464,10 @@ mod tests {
     #[test]
     fn localizes_links_except_language_switchers() {
         let i = site();
-        let html = r#"<a href="/pricing/">p</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#;
+        let html = r#"<a href="/pricing/">p</a> <a href='/pricing/#faq'>q</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#;
         assert_eq!(
             i.localize_links(html, "es"),
-            r#"<a href="/es/pricing/">p</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#
+            r#"<a href="/es/pricing/">p</a> <a href='/es/pricing/#faq'>q</a> <a class="x" href="/blog/">b</a> <a href="/" hreflang="en">English</a> <a href="https://x.com/">x</a>"#
         );
         assert_eq!(i.localize_links(html, "en"), html);
     }
