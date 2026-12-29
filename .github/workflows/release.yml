@@ -5,6 +5,10 @@ on:
   release:
     types: [created]
 
+# The built-in token can upload release assets; it needs write access to contents.
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build
@@ -24,7 +28,7 @@ jobs:
       - name: Compile and release All
         uses: rust-build/rust-build.action@v1.4.5
         env:
-          GITHUB_TOKEN: ${{ secrets.GH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           TOOLCHAIN_VERSION: 1.84.1 
           RUSTTARGET: ${{ matrix.target }}
